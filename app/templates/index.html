@@ -38,7 +38,7 @@ ul.events time { color:#6d7a89; flex:0 0 5.4rem; font-variant-numeric: tabular-n
 li.kind-rollback span.msg, li.kind-clamp span.msg { color:#ffb86b; }
 li.kind-source-switch span.msg, li.kind-active-source span.msg { color:#8fc3ff; }
 li.kind-restart span.msg { color:#d2a8ff; }
-input[type=text] { background:#0c0f13; border:1px solid #2b333e; color:#e6e6e6; border-radius:6px; padding:.3rem .5rem; font-size:.84rem; }
+input[type=text], input[type=number] { background:#0c0f13; border:1px solid #2b333e; color:#e6e6e6; border-radius:6px; padding:.3rem .5rem; font-size:.84rem; }
 #probe-out { margin-top:.6rem; }
 .err { color:#ff9aa2; }
 </style>
@@ -95,6 +95,27 @@ input[type=text] { background:#0c0f13; border:1px solid #2b333e; color:#e6e6e6; 
     </section>
 
     <section class="card" style="grid-column: 1 / -1;">
+      <h2>请求整形（按客户端地址 · 超限报文不进入工作线程）</h2>
+      <div class="row">
+        <label class="muted">令牌速率 <input type="number" id="sh-rate" min="0.01" step="0.1" style="width:6rem"> 包/秒/客户端</label>
+        <label class="muted">突发额度 <input type="number" id="sh-burst" min="1" step="1" style="width:5.5rem"> 包</label>
+        <label class="muted">每客户端并发 <input type="number" id="sh-conc" min="1" step="1" style="width:5rem"></label>
+        <label class="muted">全局在途上限 <input type="number" id="sh-global" min="1" step="1" style="width:6rem"></label>
+        <button onclick="saveShaping()">保存整形参数</button>
+        <span class="muted" id="shaping-save-note"></span>
+      </div>
+      <div class="muted mono" id="shaping-stats" style="margin:.6rem 0"></div>
+      <table id="clients-table">
+        <thead><tr>
+          <th style="width:auto">客户端地址</th><th>请求</th><th>放行</th>
+          <th>丢弃（速率/并发/全局）</th><th>在途</th><th>令牌</th><th>最近活跃</th>
+        </tr></thead>
+        <tbody></tbody>
+      </table>
+      <div class="muted" id="clients-note" style="margin-top:.4rem"></div>
+    </section>
+
+    <section class="card" style="grid-column: 1 / -1;">
       <h2>事件日志</h2>
       <ul class="events" id="events"></ul>
     </section>
@@ -138,6 +159,8 @@ function render(status) {
   const srv = status.server;
   setText("daemon-stats", `UDP ${srv.host}:${srv.port} · 请求 ${srv.requests} · 应答 ${srv.replies} · 拒绝 ${srv.rejected}`);
 
+  renderShaping(srv.shaping);
+
   const tbody = document.querySelector("#sources-table tbody");
   tbody.innerHTML = "";
   for (const s of status.sampler.sources) {
@@ -174,6 +197,74 @@ function render(status) {
 
 function escapeHtml(s) {
   return String(s).replace(/[&<>"']/g, ch => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[ch]));
+}
+
+const MAX_CLIENT_ROWS = 40;
+
+function setInput(id, value) {
+  // Do not clobber a field the operator is currently editing.
+  const el = document.getElementById(id);
+  if (document.activeElement !== el) el.value = value;
+}
+
+function renderShaping(sh) {
+  if (!sh) return;
+  const cfg = sh.config;
+  setInput("sh-rate", cfg.rate_per_sec);
+  setInput("sh-burst", cfg.burst);
+  setInput("sh-conc", cfg.max_concurrent_per_client);
+  setInput("sh-global", cfg.max_inflight_global);
+  setText("shaping-stats",
+    `总请求 ${sh.requests} · 放行 ${sh.admitted} · 丢弃 ${sh.dropped}` +
+    `（速率 ${sh.dropped_rate} / 并发 ${sh.dropped_concurrency} / 全局 ${sh.dropped_global}）` +
+    ` · 当前在途 ${sh.inflight_global}/${cfg.max_inflight_global}` +
+    ` · 跟踪客户端 ${sh.tracked_clients}/${cfg.max_tracked_clients}`);
+
+  const tbody = document.querySelector("#clients-table tbody");
+  tbody.innerHTML = "";
+  const rows = sh.clients.slice(0, MAX_CLIENT_ROWS);
+  for (const c of rows) {
+    const tr = document.createElement("tr");
+    const hot = c.inflight > 0 ? ` <span class="badge warn">在途 ${c.inflight}</span>` : "";
+    tr.innerHTML = `
+      <td class="mono">${escapeHtml(c.address)}${hot}</td>
+      <td class="mono">${c.requests}</td>
+      <td class="mono">${c.admitted}</td>
+      <td class="mono">${c.dropped_rate} / ${c.dropped_concurrency} / ${c.dropped_global}</td>
+      <td class="mono">${c.inflight}</td>
+      <td class="mono">${c.tokens}</td>
+      <td class="mono">${fmtAge(c.last_seen_age)}前</td>`;
+    tbody.appendChild(tr);
+  }
+  const hidden = sh.clients.length - rows.length;
+  setText("clients-note",
+    (sh.clients.length === 0 ? "尚无客户端请求。" : "") +
+    (hidden > 0 ? `另有 ${hidden} 个客户端未显示（表格有界，仅显示最近活跃的前 ${MAX_CLIENT_ROWS} 个）。` : "") +
+    " 统计保存在内存中，重启后清零。");
+}
+
+async function saveShaping() {
+  const note = document.getElementById("shaping-save-note");
+  const body = {
+    rate_per_sec: parseFloat(document.getElementById("sh-rate").value),
+    burst: parseFloat(document.getElementById("sh-burst").value),
+    max_concurrent_per_client: parseInt(document.getElementById("sh-conc").value, 10),
+    max_inflight_global: parseInt(document.getElementById("sh-global").value, 10),
+  };
+  if ([body.rate_per_sec, body.burst, body.max_concurrent_per_client, body.max_inflight_global].some(v => !isFinite(v))) {
+    note.textContent = "参数不完整或不是数字";
+    return;
+  }
+  const r = await fetch("/api/shaping", {
+    method: "POST", headers: {"Content-Type": "application/json"},
+    body: JSON.stringify(body)});
+  if (!r.ok) {
+    note.textContent = "保存失败：" + r.status;
+    return;
+  }
+  note.textContent = "已保存（立即生效）";
+  setTimeout(() => { note.textContent = ""; }, 3000);
+  render(await r.json());
 }
 
 async function getStatus() {

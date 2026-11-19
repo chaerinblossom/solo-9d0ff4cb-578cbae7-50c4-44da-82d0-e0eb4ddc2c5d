@@ -31,7 +31,9 @@ DATA_PATH=/tmp/history.json NTP_PORT=123 python run_service.py
 - 两路上游的启用状态、可达性、失败次数、层数、RTT，并可一键停用/启用；
 - “发送真实 NTP 请求”：对任一上游或对本机服务真正发一个 UDP NTP 包并解析回复，
   如实显示有效性、offset、RTT 或错误原因；
-- 事件日志（取样、回拨拒绝、钳制、切源、启动时忽略旧样本等）。
+- 请求整形面板：实时调整每客户端令牌桶速率、突发额度、每客户端并发上限和全局在途
+  上限，并显示有界的每客户端请求/丢弃/在途统计；
+- 事件日志（取样、回拨拒绝、钳制、切源、整形参数变更、启动时忽略旧样本等）。
 
 ## 关键行为与实现
 
@@ -72,16 +74,41 @@ DATA_PATH=/tmp/history.json NTP_PORT=123 python run_service.py
 持久化的 `history.json` 仅作审计展示；`ClockState` 启动时只读取条数用于提示，
 **绝不**用其中时间恢复时钟。重启后必须由上游新样本确认才重新同步。
 
+### 5. 按客户端地址的请求整形
+
+隔离网内某台设备失控连续发包时，其余设备仍要及时校时。`app/shaping.py` 在
+UDP 接收循环里、**创建工作线程之前**对每个报文判定：
+
+- **每客户端令牌桶**：按源 IP 独立计量，`NTP_SHAPING_RATE`（默认 4 包/秒）为
+  补充速率，`NTP_SHAPING_BURST`（默认 16）为突发额度；令牌不足直接丢弃；
+- **每客户端并发上限**：`NTP_SHAPING_MAX_CONCURRENT`（默认 4）限制单个客户端
+  的在途报文数；
+- **全局在途上限**：`NTP_SHAPING_MAX_INFLIGHT`（默认 32）限制所有客户端合计的
+  在途报文数。
+
+公平性由判定顺序保证：客户端只有先通过自己的令牌桶和自己的并发上限，才会占用
+全局名额，因此单个客户端最多占 `MAX_CONCURRENT` 个全局名额，且补充速度受自己的
+令牌桶限制，无法挤占其他设备。
+
+- 四个参数均可在网页实时调整（`POST /api/shaping`），环境变量只提供启动默认值；
+  配置是不可变快照、整体原子替换，每个报文到达时只读取一次引用，因此改参与报文
+  到达交错时，每个报文都按**同一组完整参数**判定，不会出现新旧参数混搭；
+- 客户端统计表有界（`NTP_SHAPING_MAX_CLIENTS`，默认 256，LRU 淘汰），网页显示
+  每客户端请求/放行/按原因丢弃/在途/令牌，全部计数在内存中，重启后清零；
+- 被整形丢弃的报文不应答（避免放大流量），只计入丢弃统计。
+
 ## 测试与自测
 
 ```bash
 python -m pip install -r requirements.txt -r requirements-dev.txt
-python -m pytest tests/ -q          # 41 个单元/集成测试
+python -m pytest tests/ -q          # 66 个单元/集成测试
 python tests/selftest_scenarios.py  # 真实 UDP、真实线程的操作员视角自测
+python tests/selftest_shaping.py    # 整形专项自测：突发、并发公平、改参交错
 ```
 
 覆盖：协议编解码与拒绝路径、回拨/钳制/切源/前跳、保鲜期与过期、重启不复用旧样本、
-并发“取样 vs 应答”一致性、真实 loopback UDP 端到端、Web API 与探测接口。
+并发“取样 vs 应答”一致性、真实 loopback UDP 端到端、Web API 与探测接口、
+令牌桶/突发/并发/全局在途判定、配置原子替换与交错、客户端表有界淘汰、重启计数清零。
 
 ## 目录
 
@@ -91,6 +118,7 @@ app/clock.py         时钟状态机、事件、审计历史
 app/upstream.py      UDP 取样客户端（归属校验）
 app/sampler.py       轮询、来源选择、失联处理
 app/ntp_server.py    UDP 应答服务（单快照生成应答）
+app/shaping.py       按客户端地址的请求整形（令牌桶 + 并发 + 全局在途）
 app/web.py           FastAPI 网页与探测接口
 app/templates/       网页
 fake_upstream/       可调偏/停用的本地上游（NTP + HTTP 控制页）

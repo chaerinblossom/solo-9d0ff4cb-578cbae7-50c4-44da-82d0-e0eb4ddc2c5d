@@ -1,4 +1,5 @@
 import os
+import socket
 import sys
 import time
 
@@ -7,7 +8,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import pytest
 from fastapi.testclient import TestClient
 
-from app import web
+from app import ntp_proto, web
 from app.clock import Sample
 from app.config import Settings
 from app.upstream import QueryOutcome, UpstreamConfig
@@ -166,3 +167,90 @@ def test_restart_ignores_old_history(app_client, tmp_path):
     assert fresh.clock.status().synced is False
     assert fresh.clock.status().state == "never-synced"
     assert fresh.clock.describe()["restored_history_samples"] >= 1
+
+
+# ----------------------------------------------------------- request shaping
+
+def _udp_burst(port: int, count: int, reply_timeout: float = 0.4) -> int:
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    sock.settimeout(reply_timeout)
+    try:
+        for _ in range(count):
+            nonce = int.from_bytes(os.urandom(8), "big")
+            sock.sendto(ntp_proto.client_request_nonce(nonce),
+                        ("127.0.0.1", port))
+        replies = 0
+        while True:
+            try:
+                sock.recvfrom(1024)
+                replies += 1
+            except (socket.timeout, TimeoutError):
+                break
+        return replies
+    finally:
+        sock.close()
+
+
+def test_shaping_status_defaults_and_update(app_client):
+    client, state, _stub = app_client
+    sh = client.get("/api/status").json()["server"]["shaping"]
+    assert sh["requests"] == 0
+    assert sh["clients"] == []
+    cfg = sh["config"]
+    assert cfg["rate_per_sec"] == 4.0
+    assert cfg["burst"] == 16.0
+    assert cfg["max_concurrent_per_client"] == 4
+    assert cfg["max_inflight_global"] == 32
+    assert cfg["max_tracked_clients"] == 256
+
+    r = client.post("/api/shaping", json={
+        "rate_per_sec": 1.5, "burst": 2,
+        "max_concurrent_per_client": 1, "max_inflight_global": 4})
+    assert r.status_code == 200
+    cfg = r.json()["server"]["shaping"]["config"]
+    assert cfg["rate_per_sec"] == 1.5
+    assert cfg["burst"] == 2
+    assert cfg["max_concurrent_per_client"] == 1
+    assert cfg["max_inflight_global"] == 4
+    # The stats-table bound is an env-only setting, not web-adjustable.
+    assert cfg["max_tracked_clients"] == 256
+
+
+def test_shaping_update_rejects_invalid_values(app_client):
+    client, state, _stub = app_client
+    base = {"rate_per_sec": 1.0, "burst": 2,
+            "max_concurrent_per_client": 1, "max_inflight_global": 4}
+    for field, bad in (("rate_per_sec", 0), ("rate_per_sec", -1),
+                       ("burst", 0), ("max_concurrent_per_client", 0),
+                       ("max_inflight_global", 0)):
+        r = client.post("/api/shaping", json=dict(base, **{field: bad}))
+        assert r.status_code == 422, field
+    # Config unchanged after the rejected updates.
+    cfg = client.get("/api/status").json()["server"]["shaping"]["config"]
+    assert cfg["rate_per_sec"] == 4.0
+
+
+def test_shaping_applies_to_live_udp_and_resets_on_restart(app_client):
+    client, state, _stub = app_client
+    r = client.post("/api/shaping", json={
+        "rate_per_sec": 0.001, "burst": 2,
+        "max_concurrent_per_client": 4, "max_inflight_global": 8})
+    assert r.status_code == 200
+    port = state.server.bound_port
+
+    replies = _udp_burst(port, 6)
+    assert replies == 2  # burst allowance only; the rest dropped at the door
+
+    sh = client.get("/api/status").json()["server"]["shaping"]
+    assert sh["requests"] == 6
+    assert sh["admitted"] == 2
+    assert sh["dropped_rate"] == 4
+    assert sh["clients"][0]["address"] == "127.0.0.1"
+    assert sh["clients"][0]["requests"] == 6
+
+    # A simulated restart (new AppState) starts with zeroed counters.
+    fresh = web.AppState(state.settings)
+    fresh_sh = fresh.shaper.describe()
+    assert fresh_sh["requests"] == 0
+    assert fresh_sh["admitted"] == 0
+    assert fresh_sh["clients"] == []

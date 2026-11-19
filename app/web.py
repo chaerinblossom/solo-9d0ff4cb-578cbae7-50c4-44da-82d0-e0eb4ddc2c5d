@@ -18,6 +18,7 @@ from .clock import ClockState, EventLog, HistoryStore
 from .config import Settings, load_settings
 from .ntp_server import NtpServer
 from .sampler import Sampler
+from .shaping import ClientShaper, ShapingConfig
 from .upstream import UpstreamConfig
 
 
@@ -32,6 +33,13 @@ class ProbeRequest(BaseModel):
 
 class PauseRequest(BaseModel):
     paused: bool
+
+
+class ShapingUpdate(BaseModel):
+    rate_per_sec: float = Field(gt=0, le=100_000)
+    burst: float = Field(ge=1, le=1_000_000)
+    max_concurrent_per_client: int = Field(ge=1, le=100_000)
+    max_inflight_global: int = Field(ge=1, le=1_000_000)
 
 
 class AppState:
@@ -53,11 +61,21 @@ class AppState:
             timeout=settings.sample_timeout,
             events=self.events,
         )
+        self.shaper = ClientShaper(
+            ShapingConfig(
+                rate_per_sec=settings.shaping_rate,
+                burst=settings.shaping_burst,
+                max_concurrent_per_client=settings.shaping_max_concurrent,
+                max_inflight_global=settings.shaping_max_inflight,
+                max_tracked_clients=settings.shaping_max_clients,
+            )
+        )
         self.server = NtpServer(
             self.clock,
             host=settings.ntp_host,
             port=settings.ntp_port,
             events=self.events,
+            shaper=self.shaper,
         )
 
     def start(self) -> None:
@@ -176,6 +194,28 @@ def create_app(settings: Settings | None = None, state: AppState | None = None) 
     def api_pause(body: PauseRequest) -> JSONResponse:
         st: AppState = app.state.ntp
         st.sampler.set_paused(body.paused)
+        return JSONResponse(build_status())
+
+    @app.post("/api/shaping")
+    def api_update_shaping(body: ShapingUpdate) -> JSONResponse:
+        """Replace the shaping parameters with one complete new set.
+
+        The swap is atomic: datagrams arriving during the update are judged
+        entirely by the old set or entirely by the new one.
+        """
+        st: AppState = app.state.ntp
+        cfg = st.shaper.update(
+            rate_per_sec=body.rate_per_sec,
+            burst=body.burst,
+            max_concurrent_per_client=body.max_concurrent_per_client,
+            max_inflight_global=body.max_inflight_global,
+        )
+        st.events.add(
+            "shaping-config",
+            f"shaping updated: rate={cfg.rate_per_sec}/s burst={cfg.burst} "
+            f"per-client-concurrency={cfg.max_concurrent_per_client} "
+            f"global-inflight={cfg.max_inflight_global}",
+        )
         return JSONResponse(build_status())
 
     @app.post("/api/refresh")

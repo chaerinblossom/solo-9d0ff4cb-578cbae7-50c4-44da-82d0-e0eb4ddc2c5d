@@ -13,6 +13,7 @@ import threading
 
 from . import ntp_proto
 from .clock import ClockState, EventLog
+from .shaping import ClientShaper, ShapingConfig
 
 
 class NtpServer:
@@ -24,6 +25,7 @@ class NtpServer:
         port: int = 123,
         events: EventLog | None = None,
         max_workers: int = 16,
+        shaper: ClientShaper | None = None,
     ) -> None:
         self.clock = clock
         self.host = host
@@ -36,8 +38,12 @@ class NtpServer:
         self.replies = 0
         self.rejected = 0
         self._lock = threading.Lock()
-        self._max_workers = max_workers
-        self._sem = threading.BoundedSemaphore(max_workers)
+        # Per-client shaping happens at the receive loop, before any worker
+        # thread is spawned.  Without an explicit shaper, fall back to one
+        # whose global in-flight cap matches the historical worker limit.
+        self.shaper = shaper or ClientShaper(
+            ShapingConfig(max_inflight_global=max_workers)
+        )
 
     def start(self) -> None:
         sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -68,21 +74,21 @@ class NtpServer:
                 continue
             except OSError:
                 break
-            # Cheap amplification guard: a single worker thread handles each
-            # datagram; excess concurrency simply drops.
-            if not self._sem.acquire(blocking=False):
-                with self._lock:
-                    self.rejected += 1
+            # Shape first: an over-limit datagram is dropped here and never
+            # reaches a worker thread.  The permit carries the client's
+            # in-flight slot, released when the worker finishes.
+            permit = self.shaper.admit(addr[0])
+            if permit is None:
                 continue
             threading.Thread(
-                target=self._handle_and_release, args=(data, addr), daemon=True
+                target=self._handle_and_release, args=(data, addr, permit), daemon=True
             ).start()
 
-    def _handle_and_release(self, data: bytes, addr) -> None:
+    def _handle_and_release(self, data: bytes, addr, permit) -> None:
         try:
             self._handle(data, addr)
         finally:
-            self._sem.release()
+            permit.release()
 
     def _handle(self, data: bytes, addr) -> None:
         with self._lock:
@@ -153,4 +159,5 @@ class NtpServer:
                 "requests": self.requests,
                 "replies": self.replies,
                 "rejected": self.rejected,
+                "shaping": self.shaper.describe(),
             }

@@ -60,6 +60,13 @@ class Settings:
     http_port: int
     data_path: str
     probe_timeout: float
+    # Request-shaping defaults (all adjustable live via the web UI; these
+    # values only apply at process start).
+    shaping_rate: float = 4.0
+    shaping_burst: float = 16.0
+    shaping_max_concurrent: int = 4
+    shaping_max_inflight: int = 32
+    shaping_max_clients: int = 256
 
 
 def load_settings() -> Settings:
@@ -75,4 +82,9 @@ def load_settings() -> Settings:
         http_port=int(os.environ.get("HTTP_PORT", "8000")),
         data_path=os.environ.get("DATA_PATH", "/data/history.json"),
         probe_timeout=float(os.environ.get("PROBE_TIMEOUT", "2")),
+        shaping_rate=float(os.environ.get("NTP_SHAPING_RATE", "4")),
+        shaping_burst=float(os.environ.get("NTP_SHAPING_BURST", "16")),
+        shaping_max_concurrent=int(os.environ.get("NTP_SHAPING_MAX_CONCURRENT", "4")),
+        shaping_max_inflight=int(os.environ.get("NTP_SHAPING_MAX_INFLIGHT", "32")),
+        shaping_max_clients=int(os.environ.get("NTP_SHAPING_MAX_CLIENTS", "256")),
     )

@@ -27,6 +27,13 @@ services:
       NTP_PORT: "123"
       HTTP_PORT: "8000"
       DATA_PATH: "/data/history.json"
+      # 请求整形默认值（网页可实时调整；重启后恢复为这些值，计数清零）。
+      # 失控设备超过 速率/突发/并发 任一限制的报文在进入工作线程前被丢弃。
+      NTP_SHAPING_RATE: "4"        # 每客户端令牌桶速率（包/秒）
+      NTP_SHAPING_BURST: "16"      # 每客户端突发额度（包）
+      NTP_SHAPING_MAX_CONCURRENT: "4"   # 每客户端并发上限
+      NTP_SHAPING_MAX_INFLIGHT: "32"    # 全局在途上限
+      NTP_SHAPING_MAX_CLIENTS: "256"    # 客户端统计表上限（LRU 淘汰）
       TZ: "UTC"
     volumes:
       - ntp-data:/data
